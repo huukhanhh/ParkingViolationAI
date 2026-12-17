@@ -1,0 +1,12 @@
+{
+  "model": "YOLO11s",
+  "ultralytics": "8.4.231",
+  "profile": "full",
+  "seed": 42,
+  "epochs": 50,
+  "imgsz": 640,
+  "batch": 8,
+  "dataset_sha256": "52d3ff61903eeb367d5879aec32c6acf0d865a2905191789841b1962822a3ce9",
+  "weights_sha256": "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5",
+  "weights_url": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo11s.pt"
+}

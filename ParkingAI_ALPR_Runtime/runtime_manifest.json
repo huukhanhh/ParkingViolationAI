@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "profile": "full",
+  "assets": {
+    "vehicle": "best_vehicle.pt",
+    "plate": "plate_detector.pt",
+    "ocr": "global_mobile_vit_v2_ocr.onnx"
+  },
+  "selected_ocr": "global",
+  "ocr_profiles": {
+    "international": {
+      "file": "global_mobile_vit_v2_ocr.onnx",
+      "model": "global"
+    },
+    "vietnam": {
+      "file": "cct_s_v1_vn.onnx",
+      "model": "cct"
+    }
+  },
+  "plate_imgsz": 768,
+  "selected_plate": "fine_tuned",
+  "thresholds": {
+    "ocr": 0.7,
+    "min_consistent_frames": 2
+  },
+  "dataset_sha256": "52d3ff61903eeb367d5879aec32c6acf0d865a2905191789841b1962822a3ce9",
+  "plate_dataset_sha256": "d7f99324e9b4ee7d37a63d8ac06bc4d213f15f1e8b21130fdb2e64e5253a23c7",
+  "weights_sha256": {
+    "vehicle": "ff152ada7c5bb46b5a38f3e2a24573547a402973af34c8374321ff5e1c8b34c5",
+    "plate": "a5bd21db9a369a040bd3d663ee238c43b4f367d1bfd47a6a59a9395071f29e5f",
+    "ocr": "e2fe5946c02e73901f73d21b3b7223a0c3e3b02059d4964fbf279b01af38d63c"
+  },
+  "origin": {
+    "vehicle": "ParkingAI YOLO11s fine-tuned from COCO",
+    "plate": "YOLOv8n biển số fine-tuned · https://huggingface.co/neitpm/vn-plate-detection-benchmark/resolve/main/weights/yolov8n_edge.pt",
+    "ocr_cct": "https://raw.githubusercontent.com/ddkhoa2605/LicensePlateDetection/HEAD/cct_s_v1_vn.onnx",
+    "ocr_global": "https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/global_mobile_vit_v2_ocr.onnx",
+    "ocr_crnn": "CRNN+CTC trained in Notebook 02"
+  },
+  "ocr_selection": "Regional validation exact-match, tie-break lower CER; macro for international",
+  "metrics": {
+    "vehicle": "evaluation/metrics_by_source.csv",
+    "plate": "alpr/plate_detection_metrics.csv",
+    "ocr": "alpr/ocr_test_by_region.csv",
+    "scene": "alpr/international_scene_ocr.csv",
+    "video": "alpr/demo_video_results.json if video supplied, no labeled event score"
+  }
+}

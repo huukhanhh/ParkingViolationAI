@@ -1,0 +1,12 @@
+streamlit>=1.50.0
+ultralytics==8.4.231
+onnxruntime>=1.20,<2
+lap>=0.5.12
+opencv-python>=4.8.0
+pillow>=10.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+plotly>=5.20.0
+gTTS>=2.5.0
+edge-tts>=6.1.0
+pytest>=8.0.0

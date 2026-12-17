@@ -1,0 +1,24 @@
+{
+  "video_name": "StreetScene_Test029_DoXeHangHai.mp4",
+  "zone_name": "cấm đỗ A",
+  "dwell_seconds": 5.0,
+  "plate_profile": "international",
+  "polygon": [
+    [
+      0.367925,
+      0.106858
+    ],
+    [
+      0.223585,
+      0.232697
+    ],
+    [
+      0.585849,
+      0.989409
+    ],
+    [
+      0.895283,
+      0.984375
+    ]
+  ]
+}

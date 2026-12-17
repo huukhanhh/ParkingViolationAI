@@ -1,0 +1,7 @@
+{
+  "source": "https://raw.githubusercontent.com/neitpm/vn-plate/master/tests/fixtures/case2_standard_4_3_orig.jpg",
+  "expected": "48A02866",
+  "predicted": "48A02866",
+  "exact_match": true,
+  "scope": "single public close-up, not an event"
+}

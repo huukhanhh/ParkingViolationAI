@@ -20,6 +20,7 @@ from src.event_manager import (
 )
 from src.parking_pipeline import ParkingPipeline
 from src.polygon_utils import (
+    collect_valid_zones,
     load_clip_config,
     map_ocr_label_to_profile,
     save_clip_config,
@@ -585,6 +586,134 @@ def test_evaluation_missing_csv_and_missing_column_graceful(tmp_path: Path) -> N
     assert "coverage" in data["ocr_test_by_region"].missing_columns
 
 
+def test_multi_zone_config_save_load_and_legacy_compat(tmp_path: Path) -> None:
+    """Several zones round-trip through the clip config; old single-zone files still load."""
+    zone_a = [(0.05, 0.3), (0.35, 0.3), (0.35, 0.9), (0.05, 0.9)]
+    zone_b = [(0.65, 0.3), (0.95, 0.3), (0.95, 0.9), (0.65, 0.9)]
+    save_clip_config(
+        "multi.mp4",
+        zones=[
+            {"name": "cấm đỗ A", "polygon": zone_a},
+            {"name": "cổng B", "polygon": zone_b},
+        ],
+        dwell_seconds=6.0,
+        plate_profile="Quốc tế",
+        config_dir=tmp_path,
+    )
+    loaded = load_clip_config("multi.mp4", config_dir=tmp_path)
+    assert loaded is not None
+    assert [z["name"] for z in loaded["zones"]] == ["cấm đỗ A", "cổng B"]
+    assert loaded["zones"][1]["polygon"] == [tuple(p) for p in zone_b]
+    # Legacy keys mirror the first zone
+    assert loaded["zone_name"] == "cấm đỗ A"
+    assert loaded["polygon"] == [tuple(p) for p in zone_a]
+
+    # A saved zone that is invalid (< 3 vertices) must be rejected, and empty zones are ignored on collect
+    with pytest.raises(ValueError):
+        save_clip_config(
+            "bad.mp4",
+            zones=[{"name": "x", "polygon": [(0.1, 0.1), (0.2, 0.2)]}],
+            dwell_seconds=8.0,
+            plate_profile="Quốc tế",
+            config_dir=tmp_path,
+        )
+    assert len(collect_valid_zones([{"name": "A", "polygon": zone_a}, {"name": "B", "polygon": []}])) == 1
+
+    # Old single-zone file (no "zones" key) loads as one zone
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "video_name": "legacy.mp4",
+                "zone_name": "vùng cũ",
+                "dwell_seconds": 8.0,
+                "plate_profile": "international",
+                "polygon": [list(p) for p in zone_a],
+            }
+        ),
+        encoding="utf-8",
+    )
+    old = load_clip_config("legacy.mp4", config_dir=tmp_path)
+    assert old is not None and len(old["zones"]) == 1 and old["zones"][0]["name"] == "vùng cũ"
+
+
+def _two_zone_pipeline(script, dwell_seconds=4.0) -> ParkingPipeline:
+    engine = _build_scripted_pipeline(script, [None] * 40, dwell_seconds=dwell_seconds)
+    engine.zones = [
+        {"name": "cấm đỗ A", "polygon": np.asarray([(0.05, 0.3), (0.35, 0.3), (0.35, 0.9), (0.05, 0.9)], dtype=np.float32)},
+        {"name": "cấm đỗ B", "polygon": np.asarray([(0.65, 0.3), (0.95, 0.3), (0.95, 0.9), (0.65, 0.9)], dtype=np.float32)},
+    ]
+    return engine
+
+
+def test_multi_zone_each_zone_alerts_with_its_own_name(tmp_path: Path) -> None:
+    """Two vehicles parked in two different zones -> two events, each carrying its own zone name."""
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    box_a = (70, 120, 190, 230)    # center (130, 175) -> inside zone A
+    box_b = (450, 120, 570, 230)   # center (510, 175) -> inside zone B
+    box_out = (260, 120, 380, 230)  # center (320, 175) -> outside both zones
+    script = [[(1, 0, box_a), (2, 0, box_b), (3, 0, box_out)] for _ in range(8)]
+    engine = _two_zone_pipeline(script)
+    mgr = RunEventManager(
+        video_name="two_zones.mp4", zone_name="cấm đỗ A, cấm đỗ B", plate_profile="international",
+        dwell_seconds=4.0, runs_root=tmp_path,
+    )
+
+    speak_cmds = []
+    for t in range(8):
+        res = engine.process_frame(frame, float(t))
+        ann = annotate_runtime_frame(
+            frame,
+            polygon=[(0.05, 0.3), (0.35, 0.3), (0.35, 0.9), (0.05, 0.9)],
+            zone_name="cấm đỗ A",
+            zones=[
+                {"name": "cấm đỗ A", "polygon": [(0.05, 0.3), (0.35, 0.3), (0.35, 0.9), (0.05, 0.9)]},
+                {"name": "cấm đỗ B", "polygon": [(0.65, 0.3), (0.95, 0.3), (0.95, 0.9), (0.65, 0.9)]},
+            ],
+            tracks=res["tracks"],
+            timestamp_s=float(t),
+            dwell_threshold_s=4.0,
+            plate_profile="international",
+            debug_mode=True,
+        )
+        assert ann.shape == frame.shape
+        cmds = mgr.ingest_result(res, timestamp_s=float(t), annotated_frame_bgr=ann)
+        speak_cmds.extend(c for c in cmds if c["action"] == "speak")
+        by_tid = {tr["track_id"]: tr for tr in res["tracks"]}
+        assert by_tid[1]["zone"] == "cấm đỗ A" and by_tid[1]["inside"]
+        assert by_tid[2]["zone"] == "cấm đỗ B" and by_tid[2]["inside"]
+        assert not by_tid[3]["inside"] and by_tid[3]["zone"] == ""
+
+    assert len(mgr.events) == 2  # the vehicle outside both zones never triggers
+    zones_by_track = {ev.track_id: ev.zone for ev in mgr.events.values()}
+    assert zones_by_track == {1: "cấm đỗ A", 2: "cấm đỗ B"}
+    assert len(speak_cmds) == 2
+    assert len({c["event_id"] for c in speak_cmds}) == 2
+
+
+def test_multi_zone_vehicle_moving_between_zones_closes_and_restarts_counter(tmp_path: Path) -> None:
+    """A vehicle that jumps from zone A to zone B ends zone A's alert and restarts counting in zone B."""
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    box_a = (70, 120, 190, 230)
+    box_b = (450, 120, 570, 230)
+    script = [[(7, 0, box_a)] for _ in range(6)] + [[(7, 0, box_b)] for _ in range(6)]
+    engine = _two_zone_pipeline(script)
+    mgr = RunEventManager(
+        video_name="move_zones.mp4", zone_name="cấm đỗ A, cấm đỗ B", plate_profile="international",
+        dwell_seconds=4.0, runs_root=tmp_path,
+    )
+    cancel_cmds = []
+    for t in range(12):
+        res = engine.process_frame(frame, float(t))
+        cmds = mgr.ingest_result(res, timestamp_s=float(t), annotated_frame_bgr=frame)
+        cancel_cmds.extend(c for c in cmds if c["action"] == "cancel")
+
+    assert len(mgr.events) == 2
+    assert mgr.events[1].zone == "cấm đỗ A" and mgr.events[1].status == "closed"
+    assert mgr.events[2].zone == "cấm đỗ B" and mgr.events[2].created_at_s == pytest.approx(10.0)
+    assert any(1 in c["event_ids"] for c in cancel_cmds)
+
+
 def test_vietnamese_tts_bundled_offline_audio() -> None:
     """Verify bundled offline Vietnamese MP3 assets load without network."""
     from src.tts_engine import (
@@ -601,6 +730,30 @@ def test_vietnamese_tts_bundled_offline_audio() -> None:
 
     uri = synthesize_vietnamese_audio_data_url(GENERIC_ALERT_TEXT, allow_network=False)
     assert uri is not None and uri.startswith("data:audio/mpeg;base64,")
+
+
+def test_streamlit_demo_add_and_delete_zone_buttons() -> None:
+    """The zone manager adds a second zone (named B), selects it, and can delete it again."""
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(WORKSPACE_ROOT / "app.py"), default_timeout=30)
+    at.run()
+    assert not at.exception, at.exception
+    if "demo_zones" not in at.session_state or not at.session_state["demo_video_path"]:
+        pytest.skip("Cần clip trong demo_videos/ để hiển thị khu vực vẽ vùng.")
+
+    add_btn = next(b for b in at.button if b.label == "Thêm vùng")
+    add_btn.click().run()
+    assert not at.exception, at.exception
+    assert len(at.session_state["demo_zones"]) == 2
+    assert at.session_state["demo_active_zone"] == 1
+    assert at.session_state["demo_zone_name"] == "cấm đỗ B"
+
+    del_btn = next(b for b in at.button if b.label == "Xóa vùng này")
+    del_btn.click().run()
+    assert not at.exception, at.exception
+    assert len(at.session_state["demo_zones"]) == 1
+    assert at.session_state["demo_active_zone"] == 0
 
 
 def test_streamlit_app_renders_demo_and_evaluation_pages() -> None:

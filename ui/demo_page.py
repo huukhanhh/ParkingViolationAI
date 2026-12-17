@@ -28,6 +28,9 @@ from src.polygon_utils import (
     load_clip_config,
     save_clip_config,
     validate_polygon,
+    collect_valid_zones,
+    default_zone_name,
+    MAX_ZONES,
 )
 from src.runtime_manager import RuntimeValidationResult, create_parkingai_engine
 from src.video_utils import (
@@ -35,7 +38,7 @@ from src.video_utils import (
     annotate_runtime_frame,
     discover_demo_videos,
     draw_zone_preview,
-    encode_frame_jpeg_b64,
+    draw_zones_preview,    encode_frame_jpeg_b64,
     format_timestamp,
     inspect_video,
     read_video_frame,
@@ -60,6 +63,9 @@ def _init_demo_state() -> None:
         "demo_poly_revision": 1,
         "demo_poly_last_seq": -1,
         "demo_zone_name": "cấm đỗ A",
+        "demo_zones": [{"name": "cấm đỗ A", "polygon": []}],
+        "demo_active_zone": 0,
+        "demo_zone_select": 0,
         "demo_dwell_seconds": 8.0,
         "demo_ocr_label": "Quốc tế",
         "demo_run_status": "idle",  # idle | running | paused | stopped | finished
@@ -80,6 +86,65 @@ def _init_demo_state() -> None:
             st.session_state[k] = v
 
 
+def _sync_active_to_zones() -> None:
+    """Write the working polygon/name (edited on the canvas) back into the active zone entry."""
+    zones = st.session_state["demo_zones"]
+    active = min(int(st.session_state["demo_active_zone"]), len(zones) - 1)
+    st.session_state["demo_active_zone"] = active
+    zones[active] = {
+        "name": st.session_state["demo_zone_name"],
+        "polygon": list(st.session_state["demo_polygon"]),
+    }
+
+
+def _load_active_zone(index: int) -> None:
+    """Make zone `index` the one being edited on the canvas."""
+    zones = st.session_state["demo_zones"]
+    index = max(0, min(int(index), len(zones) - 1))
+    st.session_state["demo_active_zone"] = index
+    st.session_state["demo_zone_select"] = index
+    st.session_state["demo_polygon"] = list(zones[index]["polygon"])
+    st.session_state["demo_zone_name"] = zones[index]["name"] or default_zone_name(index)
+    st.session_state["demo_poly_revision"] += 1
+    st.session_state["demo_poly_last_seq"] = -1
+
+
+def _apply_zones(zones: list[dict[str, Any]] | None) -> None:
+    """Replace all zones (e.g. when loading a clip config) and edit the first one."""
+    cleaned = [
+        {"name": str(z.get("name", "")) or default_zone_name(i), "polygon": list(z.get("polygon", []))}
+        for i, z in enumerate(zones or [])
+    ]
+    st.session_state["demo_zones"] = cleaned or [{"name": default_zone_name(0), "polygon": []}]
+    _load_active_zone(0)
+
+
+def _cb_select_zone() -> None:
+    _sync_active_to_zones()
+    _load_active_zone(int(st.session_state["demo_zone_select"]))
+
+
+def _cb_add_zone() -> None:
+    _sync_active_to_zones()
+    zones = st.session_state["demo_zones"]
+    if len(zones) >= MAX_ZONES:
+        return
+    zones.append({"name": default_zone_name(len(zones)), "polygon": []})
+    _load_active_zone(len(zones) - 1)
+
+
+def _cb_delete_zone() -> None:
+    _sync_active_to_zones()
+    zones = st.session_state["demo_zones"]
+    active = int(st.session_state["demo_active_zone"])
+    if len(zones) <= 1:
+        zones[0] = {"name": default_zone_name(0), "polygon": []}
+        _load_active_zone(0)
+        return
+    zones.pop(active)
+    _load_active_zone(min(active, len(zones) - 1))
+
+
 def _reset_run_state(*, keep_polygon: bool = True, queue_audio_reset: bool = True) -> None:
     """Reset tracker, frame counters, event manager, and browser audio queue for a fresh session."""
     st.session_state["demo_run_status"] = "idle"
@@ -95,7 +160,10 @@ def _reset_run_state(*, keep_polygon: bool = True, queue_audio_reset: bool = Tru
     profile = OCR_LABEL_TO_PROFILE.get(st.session_state.get("demo_ocr_label", "Quốc tế"), "international")
     mgr = RunEventManager(
         video_name=video_name,
-        zone_name=st.session_state.get("demo_zone_name", "cấm đỗ A"),
+        zone_name=", ".join(
+            z["name"] for z in st.session_state.get("demo_zones", []) if z.get("polygon")
+        )
+        or st.session_state.get("demo_zone_name", "cấm đỗ A"),
         plate_profile=profile,
         dwell_seconds=float(st.session_state.get("demo_dwell_seconds", 8.0)),
     )
@@ -123,16 +191,14 @@ def _switch_video(video_path: Path) -> None:
 
     saved = load_clip_config(video_path.name)
     if saved:
-        st.session_state["demo_polygon"] = saved.get("polygon", [])
-        st.session_state["demo_zone_name"] = saved.get("zone_name", "cấm đỗ A")
+        _apply_zones(saved.get("zones"))
         st.session_state["demo_dwell_seconds"] = float(saved.get("dwell_seconds", 8.0))
         st.session_state["demo_ocr_label"] = PROFILE_TO_OCR_LABEL.get(
             saved.get("plate_profile", "international"),
             "Quốc tế",
         )
     else:
-        st.session_state["demo_polygon"] = []
-        st.session_state["demo_zone_name"] = "cấm đỗ A"
+        _apply_zones(None)
         st.session_state["demo_dwell_seconds"] = 8.0
         st.session_state["demo_ocr_label"] = "Quốc tế"
 
@@ -200,6 +266,7 @@ def _render_tracks_summary(
                 "ID": f"#{tr['track_id']}",
                 "Loại xe": VEHICLE_CLASS_VI.get(tr["vehicle_class"], tr["vehicle_class"]),
                 "Trạng thái": status_map.get(tr["status"], tr["status"]),
+                "Vùng": tr.get("zone") or "—",
                 "Đứng yên": f"{float(tr['elapsed_s']):.1f}/{dwell_threshold:.0f}s"
                 if tr["inside"]
                 else "0.0s",
@@ -333,6 +400,7 @@ def _render_event_log_card(mgr: RunEventManager) -> None:
 
 def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str, Any]) -> None:
     _init_demo_state()
+    _sync_active_to_zones()
 
     if st.session_state["demo_event_manager"] is None:
         _reset_run_state(keep_polygon=True, queue_audio_reset=False)
@@ -345,11 +413,12 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
 
     has_video = bool(st.session_state.get("demo_video_path"))
     poly_ok, poly_msg, clean_polygon = validate_polygon(st.session_state.get("demo_polygon", []))
+    any_zone_ok = bool(collect_valid_zones(st.session_state["demo_zones"]))
     mgr: RunEventManager = st.session_state["demo_event_manager"]
     has_run = st.session_state["demo_frames_processed"] > 0
     has_events = len(mgr.events) > 0
 
-    render_stepper(has_video, poly_ok, has_run, has_events)
+    render_stepper(has_video, any_zone_ok, has_run, has_events)
 
     if not runtime_status.valid:
         st.error(
@@ -453,18 +522,58 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
         with c2_head:
             st.markdown("#### :material/draw: Bước 2 & 3 · Vẽ vùng cấm, cấu hình OCR & Âm thanh")
         with c2_badge:
-            if poly_ok:
+            n_valid_zones = len(collect_valid_zones(st.session_state["demo_zones"]))
+            if n_valid_zones:
                 st.badge(
-                    f"Vùng hợp lệ ({len(clean_polygon)} đỉnh)",
+                    f"{n_valid_zones} vùng hợp lệ / {len(st.session_state['demo_zones'])} vùng",
                     icon=":material/check_circle:",
                     color="green",
                 )
             else:
-                st.badge("Cần vẽ vùng ≥ 3 đỉnh", icon=":material/edit_location_alt:", color="orange")
+                st.badge("Cần vẽ ít nhất 1 vùng ≥ 3 đỉnh", icon=":material/edit_location_alt:", color="orange")
 
         col_zone, col_cfg = st.columns([1.62, 1.0], gap="medium")
 
         with col_zone:
+            with st.container(border=True):
+                run_locked = st.session_state["demo_run_status"] in ("running", "paused")
+                zones_state = st.session_state["demo_zones"]
+                zm_sel, zm_add, zm_del = st.columns([2.6, 1.0, 1.2], vertical_alignment="bottom")
+                with zm_sel:
+                    st.selectbox(
+                        "Vùng đang chỉnh sửa trên khung hình",
+                        options=list(range(len(zones_state))),
+                        format_func=lambda i: (
+                            f"{i + 1}. {zones_state[i]['name']} · "
+                            + (f"{len(zones_state[i]['polygon'])} đỉnh" if zones_state[i]["polygon"] else "chưa vẽ")
+                        ),
+                        key="demo_zone_select",
+                        on_change=_cb_select_zone,
+                        disabled=run_locked,
+                        help="Chọn vùng cấm để vẽ/sửa. Các vùng còn lại hiển thị mờ màu xanh trên khung hình.",
+                    )
+                with zm_add:
+                    st.button(
+                        "Thêm vùng",
+                        icon=":material/add_location_alt:",
+                        on_click=_cb_add_zone,
+                        disabled=run_locked or len(zones_state) >= MAX_ZONES,
+                        width="stretch",
+                        help=f"Tối đa {MAX_ZONES} vùng trên một clip.",
+                    )
+                with zm_del:
+                    st.button(
+                        "Xóa vùng này",
+                        icon=":material/wrong_location:",
+                        on_click=_cb_delete_zone,
+                        disabled=run_locked,
+                        width="stretch",
+                        help="Xóa hẳn vùng đang chọn (nếu chỉ còn 1 vùng thì chỉ đặt lại).",
+                    )
+                st.caption(
+                    "Mỗi vùng có tên và đa giác riêng. Xe dừng quá ngưỡng ở vùng nào sẽ được báo đúng tên vùng đó."
+                )
+
             with st.container(border=True):
                 z_top_l, z_top_r = st.columns([2.4, 1.2], vertical_alignment="center")
                 with z_top_l:
@@ -484,15 +593,13 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                             if new_pidx != st.session_state["demo_preview_frame_idx"]:
                                 st.session_state["demo_preview_frame_idx"] = new_pidx
                                 st.rerun()
-                        if st.session_state["demo_polygon"]:
-                            preview_overlay = draw_zone_preview(
-                                preview_bgr,
-                                st.session_state["demo_polygon"],
-                                zone_name=st.session_state["demo_zone_name"],
-                            )
+                        _sync_active_to_zones()
+                        zones_with_points = [z for z in st.session_state["demo_zones"] if z["polygon"]]
+                        if zones_with_points:
+                            preview_overlay = draw_zones_preview(preview_bgr, zones_with_points)
                             st.image(
                                 cv2.cvtColor(preview_overlay, cv2.COLOR_BGR2RGB),
-                                caption=f"Xem lại vùng '{st.session_state['demo_zone_name']}'",
+                                caption="Xem lại tất cả vùng cấm: " + ", ".join(z["name"] for z in zones_with_points),
                                 width="stretch",
                             )
                             coords_df = pd.DataFrame(
@@ -512,6 +619,11 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                     image_height=orig_h,
                     points=st.session_state["demo_polygon"],
                     zone_name=st.session_state["demo_zone_name"],
+                    other_zones=[
+                        {"name": z["name"], "points": z["polygon"]}
+                        for i, z in enumerate(st.session_state["demo_zones"])
+                        if i != st.session_state["demo_active_zone"] and z["polygon"]
+                    ],
                     revision=st.session_state["demo_poly_revision"],
                     key=f"poly_canvas_{vinfo.name}_{preview_idx}",
                 )
@@ -537,8 +649,9 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                         st.rerun()
 
                     if st.button(
-                        "Xóa vùng",
+                        "Xóa nét vẽ",
                         icon=":material/delete_outline:",
+                        help="Xóa hết các đỉnh của vùng đang chọn (không xóa vùng khác).",
                         disabled=len(st.session_state["demo_polygon"]) == 0,
                     ):
                         st.session_state["demo_polygon"] = []
@@ -557,13 +670,14 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                     if st.button(
                         "Lưu cấu hình clip",
                         icon=":material/save:",
-                        disabled=not poly_ok,
+                        disabled=not collect_valid_zones(st.session_state["demo_zones"]),
+                        help="Lưu tất cả vùng hợp lệ của clip (vùng chưa vẽ sẽ bị bỏ qua).",
                     ):
                         try:
+                            _sync_active_to_zones()
                             saved_cfg = save_clip_config(
                                 vinfo.name,
-                                polygon=clean_polygon,
-                                zone_name=st.session_state["demo_zone_name"],
+                                zones=collect_valid_zones(st.session_state["demo_zones"]),
                                 dwell_seconds=st.session_state["demo_dwell_seconds"],
                                 plate_profile=st.session_state["demo_ocr_label"],
                             )
@@ -578,8 +692,7 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                         disabled=saved_for_clip is None,
                     ):
                         if saved_for_clip:
-                            st.session_state["demo_polygon"] = saved_for_clip.get("polygon", [])
-                            st.session_state["demo_zone_name"] = saved_for_clip.get("zone_name", "cấm đỗ A")
+                            _apply_zones(saved_for_clip.get("zones"))
                             st.session_state["demo_dwell_seconds"] = float(saved_for_clip.get("dwell_seconds", 8.0))
                             st.session_state["demo_ocr_label"] = PROFILE_TO_OCR_LABEL.get(
                                 saved_for_clip.get("plate_profile", "international"),
@@ -601,12 +714,16 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
             with st.container(border=True):
                 st.markdown("**Cấu hình vùng & Bộ đọc biển số (OCR)**")
                 zone_name = st.text_input(
-                    "Tên vùng cấm đỗ",
+                    "Tên vùng đang chỉnh sửa",
                     value=st.session_state["demo_zone_name"],
                     disabled=is_locked,
+                    key=f"demo_zone_name_input_{st.session_state['demo_active_zone']}",
                     help="Hiển thị trên khung hình, nhật ký sự kiện và lời cảnh báo.",
                 )
-                st.session_state["demo_zone_name"] = zone_name.strip() or "cấm đỗ A"
+                st.session_state["demo_zone_name"] = zone_name.strip() or default_zone_name(
+                    int(st.session_state["demo_active_zone"])
+                )
+                _sync_active_to_zones()
 
                 dwell_seconds = st.number_input(
                     "Số giây dừng trước khi báo động (giây)",
@@ -718,11 +835,14 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
     # =========================================================================
     # CARD 3 · BƯỚC 4: ĐIỀU KHIỂN & GIÁM SÁT TRỰC TIẾP
     # =========================================================================
-    can_start = runtime_status.valid and poly_ok
+    _sync_active_to_zones()
+    valid_zones = collect_valid_zones(st.session_state["demo_zones"])
+    zones_ok = bool(valid_zones)
+    can_start = runtime_status.valid and zones_ok
     run_status = st.session_state["demo_run_status"]
 
     def _cb_start() -> None:
-        if not (runtime_status.valid and poly_ok):
+        if not (runtime_status.valid and zones_ok):
             return
         _reset_run_state(keep_polygon=True, queue_audio_reset=True)
         st.session_state["demo_run_status"] = "running"
@@ -745,7 +865,7 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
             ]
 
     def _cb_restart() -> None:
-        if not (runtime_status.valid and poly_ok):
+        if not (runtime_status.valid and zones_ok):
             return
         _reset_run_state(keep_polygon=True, queue_audio_reset=True)
         st.session_state["demo_run_status"] = "running"
@@ -843,8 +963,7 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                     try:
                         engine = create_parkingai_engine(
                             runtime_status.runtime_dir,
-                            polygon=clean_polygon,
-                            zone_name=st.session_state["demo_zone_name"],
+                            zones=valid_zones,
                             dwell_seconds=float(st.session_state["demo_dwell_seconds"]),
                             plate_profile=plate_profile,
                             device=device_choice,
@@ -888,8 +1007,9 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
                         result = engine.process_frame(frame_bgr, ts_s)
                         annotated_bgr = annotate_runtime_frame(
                             frame_bgr,
-                            polygon=clean_polygon,
-                            zone_name=st.session_state["demo_zone_name"],
+                            polygon=valid_zones[0]["polygon"],
+                            zone_name=valid_zones[0]["name"],
+                            zones=valid_zones,
                             tracks=result["tracks"],
                             timestamp_s=ts_s,
                             dwell_threshold_s=float(st.session_state["demo_dwell_seconds"]),
@@ -974,10 +1094,9 @@ def render_demo_page(runtime_status: RuntimeValidationResult, hw_info: dict[str,
             if st.session_state["demo_last_frame_rgb"] is not None:
                 frame_slot.image(st.session_state["demo_last_frame_rgb"], width="stretch")
             else:
-                initial_preview = draw_zone_preview(
+                initial_preview = draw_zones_preview(
                     preview_bgr,
-                    clean_polygon if poly_ok else st.session_state["demo_polygon"],
-                    zone_name=st.session_state["demo_zone_name"],
+                    [z for z in st.session_state["demo_zones"] if z["polygon"]],
                 )
                 frame_slot.image(
                     cv2.cvtColor(initial_preview, cv2.COLOR_BGR2RGB),

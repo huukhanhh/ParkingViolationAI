@@ -364,8 +364,9 @@ def load_parkingai_module(runtime_dir: Path):
 def create_parkingai_engine(
     runtime_dir: Path,
     *,
-    polygon: list[tuple[float, float]] | list[list[float]],
+    polygon: list[tuple[float, float]] | list[list[float]] | None = None,
     zone_name: str = "cấm đỗ A",
+    zones: list[dict] | None = None,
     dwell_seconds: float = 8.0,
     plate_profile: str = "international",
     device: str = "cpu",
@@ -381,6 +382,7 @@ def create_parkingai_engine(
         str(runtime_dir),
         polygon=polygon,
         zone_name=zone_name,
+        zones=zones,
         dwell_seconds=float(dwell_seconds),
         plate_profile=plate_profile,
         device=device,

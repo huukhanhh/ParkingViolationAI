@@ -113,45 +113,108 @@ def get_clip_config_path(video_name: str, config_dir: Path | None = None) -> Pat
     return base / f"{clip_config_key(video_name)}.json"
 
 
+DEFAULT_ZONE_NAME = "cấm đỗ A"
+MAX_ZONES = 8
+
+
+def default_zone_name(index: int) -> str:
+    """Return 'cấm đỗ A', 'cấm đỗ B', ... for the zero-based zone index."""
+    return f"cấm đỗ {chr(ord('A') + (int(index) % 26))}"
+
+
+def collect_valid_zones(zones: Any) -> list[dict[str, Any]]:
+    """Keep only zones whose polygons are valid. Empty names fall back to defaults.
+
+    Returns a list of {"name": str, "polygon": [(x, y), ...]} with normalized [0, 1] points.
+    """
+    valid: list[dict[str, Any]] = []
+    for idx, zone in enumerate(zones or []):
+        ok, _, cleaned = validate_polygon(zone.get("polygon", []))
+        if not ok:
+            continue
+        name = str(zone.get("name", "")).strip() or default_zone_name(idx)
+        valid.append({"name": name, "polygon": cleaned})
+    return valid
+
+
 def save_clip_config(
     video_name: str,
     *,
-    polygon: list[tuple[float, float]],
-    zone_name: str,
+    polygon: list[tuple[float, float]] | None = None,
+    zone_name: str | None = None,
+    zones: list[dict[str, Any]] | None = None,
     dwell_seconds: float,
     plate_profile: str,
     config_dir: Path | None = None,
 ) -> Path:
-    """Save normalized polygon and detection settings for a specific clip."""
-    ok, msg, cleaned = validate_polygon(polygon)
-    if not ok:
-        raise ValueError(msg)
+    """Save one or several normalized forbidden zones plus detection settings for a clip.
+
+    Pass `zones=[{"name": ..., "polygon": [...]}, ...]` for multi-zone clips, or the legacy
+    `polygon`/`zone_name` pair for a single zone. The first zone is also mirrored into the legacy
+    `polygon`/`zone_name` keys so older tools can still read the file.
+    """
+    if zones is None:
+        zones = [{"name": zone_name or DEFAULT_ZONE_NAME, "polygon": polygon or []}]
+    for zone in zones:
+        ok, msg, _ = validate_polygon(zone.get("polygon", []))
+        if not ok:
+            raise ValueError(f"Vùng '{zone.get('name', '?')}' không hợp lệ: {msg}")
+    valid = collect_valid_zones(zones)
+    if not valid:
+        raise ValueError("Cần ít nhất một vùng hợp lệ để lưu cấu hình.")
+    if len(valid) > MAX_ZONES:
+        raise ValueError(f"Chỉ hỗ trợ tối đa {MAX_ZONES} vùng cấm trên một clip.")
+
     path = get_clip_config_path(video_name, config_dir=config_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "video_name": Path(video_name).name,
-        "zone_name": str(zone_name).strip() or "cấm đỗ A",
         "dwell_seconds": float(dwell_seconds),
         "plate_profile": map_ocr_label_to_profile(plate_profile),
-        "polygon": [[x, y] for x, y in cleaned],
+        "zones": [
+            {"name": z["name"], "polygon": [[x, y] for x, y in z["polygon"]]} for z in valid
+        ],
+        "zone_name": valid[0]["name"],
+        "polygon": [[x, y] for x, y in valid[0]["polygon"]],
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
 
 def load_clip_config(video_name: str, config_dir: Path | None = None) -> dict[str, Any] | None:
-    """Load saved per-clip configuration if present and valid."""
+    """Load a saved per-clip configuration (multi-zone or legacy single-zone).
+
+    The result always contains `zones` (list of valid zones). `polygon` and `zone_name`
+    mirror the first zone for backward compatibility.
+    """
     path = get_clip_config_path(video_name, config_dir=config_dir)
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        pts = [(float(p[0]), float(p[1])) for p in data.get("polygon", [])]
-        ok, _, cleaned = validate_polygon(pts)
-        data["polygon"] = cleaned if ok else []
+        raw_zones = data.get("zones")
+        if not raw_zones:
+            raw_zones = [
+                {
+                    "name": data.get("zone_name", DEFAULT_ZONE_NAME),
+                    "polygon": data.get("polygon", []),
+                }
+            ]
+        zones = []
+        for idx, zone in enumerate(raw_zones):
+            pts = [(float(p[0]), float(p[1])) for p in zone.get("polygon", [])]
+            ok, _, cleaned = validate_polygon(pts)
+            zones.append(
+                {
+                    "name": str(zone.get("name", "")).strip() or default_zone_name(idx),
+                    "polygon": cleaned if ok else [],
+                }
+            )
+        data["zones"] = zones
+        data["polygon"] = zones[0]["polygon"] if zones else []
+        data["zone_name"] = zones[0]["name"] if zones else DEFAULT_ZONE_NAME
         data["plate_profile"] = map_ocr_label_to_profile(data.get("plate_profile", "international"))
         data["dwell_seconds"] = float(data.get("dwell_seconds", 8.0))
-        data["zone_name"] = str(data.get("zone_name", "cấm đỗ A")).strip() or "cấm đỗ A"
         return data
     except Exception:
         return None

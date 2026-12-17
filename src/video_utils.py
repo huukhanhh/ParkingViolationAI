@@ -278,6 +278,7 @@ def annotate_runtime_frame(
     dwell_threshold_s: float,
     plate_profile: str,
     debug_mode: bool = False,
+    zones: list[dict[str, Any]] | None = None,
 ) -> np.ndarray:
     """Draw polygon, color-coded vehicle boxes, Track IDs, check points, dwell timers, and optional debug HUD."""
     out = frame_bgr.copy()
@@ -286,16 +287,38 @@ def annotate_runtime_frame(
     has_alert = any(t.get("status") == "alert" for t in tracks)
     has_watch = any(t.get("status") == "watch" for t in tracks)
 
-    # 1. Draw forbidden zone polygon in exact (w, h) frame coordinates
-    if len(polygon) >= 3:
-        pts = np.array([[int(round(x * w)), int(round(y * h))] for x, y in polygon], dtype=np.int32)
-        zone_bgr = (68, 68, 239) if has_alert else (11, 158, 245) if has_watch else (90, 120, 235)
+    zone_list = list(zones) if zones else [{"name": zone_name, "polygon": polygon}]
+    zone_hud_name = ", ".join(str(z["name"]) for z in zone_list)
+
+    def _zone_tracks(zone_idx: int) -> list[dict[str, Any]]:
+        return [
+            t
+            for t in tracks
+            if t.get("inside") and (len(zone_list) == 1 or int(t.get("zone_index", 0)) == zone_idx)
+        ]
+
+    def _zone_color(zone_idx: int) -> tuple[int, int, int]:
+        zt = _zone_tracks(zone_idx)
+        if any(t.get("status") == "alert" for t in zt):
+            return (68, 68, 239)
+        if zt:
+            return (11, 158, 245)
+        return (90, 120, 235)
+
+    # 1. Draw every forbidden zone polygon in exact (w, h) frame coordinates
+    for z_idx, zone in enumerate(zone_list):
+        zpoly = zone["polygon"]
+        if len(zpoly) < 3:
+            continue
+        pts = np.array([[int(round(x * w)), int(round(y * h))] for x, y in zpoly], dtype=np.int32)
+        zone_bgr = _zone_color(z_idx)
+        z_alert = zone_bgr == (68, 68, 239)
         overlay = out.copy()
         cv2.fillPoly(overlay, [pts], color=zone_bgr)
-        cv2.addWeighted(overlay, 0.22 if has_alert else 0.16, out, 0.78 if has_alert else 0.84, 0, out)
+        cv2.addWeighted(overlay, 0.22 if z_alert else 0.16, out, 0.78 if z_alert else 0.84, 0, out)
         cv2.polylines(out, [pts], isClosed=True, color=zone_bgr, thickness=max(2, w // 380))
         if debug_mode:
-            for idx_p, (px, py) in enumerate(pts, start=1):
+            for px, py in pts:
                 cv2.circle(out, (int(px), int(py)), 5, (255, 255, 255), -1)
                 cv2.circle(out, (int(px), int(py)), 3, zone_bgr, -1)
 
@@ -336,7 +359,7 @@ def annotate_runtime_frame(
     # Top-left HUD bar
     ocr_vi = "Quốc tế" if plate_profile == "international" else "Việt Nam"
     hud_lines = [
-        f"Vùng: {zone_name}  |  Thời điểm: {format_timestamp(timestamp_s)}  |  Ngưỡng: {dwell_threshold_s:.1f}s  |  OCR: {ocr_vi}"
+        f"Vùng: {zone_hud_name}  |  Thời điểm: {format_timestamp(timestamp_s)}  |  Ngưỡng: {dwell_threshold_s:.1f}s  |  OCR: {ocr_vi}"
     ]
     if debug_mode:
         cp_mode = tracks[0].get("check_point_mode", "center") if tracks else "center"
@@ -358,17 +381,22 @@ def annotate_runtime_frame(
         )
         cy_hud += draw.textbbox((0, 0), ln, font=small_font)[3] + 5
 
-    # Zone label near top of polygon
-    if len(polygon) >= 3:
-        pts_px = np.array([[int(round(x * w)), int(round(y * h))] for x, y in polygon], dtype=np.int32)
+    # Zone labels near the top of each polygon
+    for z_idx, zone in enumerate(zone_list):
+        zpoly = zone["polygon"]
+        if len(zpoly) < 3:
+            continue
+        pts_px = np.array([[int(round(x * w)), int(round(y * h))] for x, y in zpoly], dtype=np.int32)
         zx = int(np.mean(pts_px[:, 0]))
         zy = int(np.min(pts_px[:, 1]))
-        zlabel = f"VÙNG CẤM: {zone_name}"
+        zlabel = f"VÙNG CẤM: {zone['name']}"
         zb = draw.textbbox((0, 0), zlabel, font=small_font)
         zw, zh = zb[2] - zb[0], zb[3] - zb[1]
         ztx = max(10, min(w - zw - 18, zx - zw // 2))
         zty = max(24 + hud_h, zy - zh - 10)
-        zbg = (220, 38, 38) if has_alert else (217, 119, 6) if has_watch else (37, 99, 235)
+        zt = _zone_tracks(z_idx)
+        z_has_alert = any(t.get("status") == "alert" for t in zt)
+        zbg = (220, 38, 38) if z_has_alert else (217, 119, 6) if zt else (37, 99, 235)
         draw.rounded_rectangle([ztx - 6, zty - 3, ztx + zw + 8, zty + zh + 5], radius=5, fill=zbg)
         draw.text((ztx, zty), zlabel, font=small_font, fill=(255, 255, 255))
 
@@ -422,3 +450,13 @@ def annotate_runtime_frame(
             cur_y += lh + 5
 
     return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+
+def draw_zones_preview(frame_bgr: np.ndarray, zones: list[dict[str, Any]]) -> np.ndarray:
+    """Render every forbidden zone (with its own name label) on a copy of frame_bgr."""
+    out = frame_bgr.copy()
+    for zone in zones:
+        polygon = zone.get("polygon") or []
+        if polygon:
+            out = draw_zone_preview(out, polygon, zone_name=str(zone.get("name", "")))
+    return out

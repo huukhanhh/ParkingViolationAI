@@ -63,8 +63,9 @@ class ParkingPipeline:
         self,
         runtime_dir: str | Path,
         *,
-        polygon: list[tuple[float, float]] | list[list[float]],
+        polygon: list[tuple[float, float]] | list[list[float]] | None = None,
         zone_name: str = "cấm đỗ A",
+        zones: list[dict[str, Any]] | None = None,
         dwell_seconds: float = 8.0,
         plate_profile: str = "international",
         device: str = "cpu",
@@ -120,19 +121,31 @@ class ParkingPipeline:
         self.depart_confirm_frames = max(1, int(depart_confirm_frames))
         self.max_frame_area_ratio = float(max_frame_area_ratio)
 
-        self.polygon = np.asarray(polygon, dtype=np.float32)
-        if (
-            self.polygon.ndim != 2
-            or self.polygon.shape[1] != 2
-            or len(self.polygon) < 3
-            or not np.isfinite(self.polygon).all()
-            or self.polygon.min() < 0
-            or self.polygon.max() > 1
-            or cv2.contourArea(self.polygon) < 1e-5
-            or not 0 < self.dwell
-            or not 0 < self.timeout
-        ):
-            raise ValueError("Vùng phải là đa giác hợp lệ trong [0, 1], thời gian phải dương.")
+        # One or several forbidden zones. `polygon` + `zone_name` stays supported for a single zone.
+        if zones is None:
+            if polygon is None:
+                raise ValueError("Cần cung cấp polygon hoặc zones.")
+            zones = [{"name": zone_name, "polygon": polygon}]
+        if not zones:
+            raise ValueError("Cần ít nhất một vùng cấm.")
+        self.zones: list[dict[str, Any]] = []
+        for idx, zone in enumerate(zones):
+            poly = np.asarray(zone["polygon"], dtype=np.float32)
+            if (
+                poly.ndim != 2
+                or poly.shape[1] != 2
+                or len(poly) < 3
+                or not np.isfinite(poly).all()
+                or poly.min() < 0
+                or poly.max() > 1
+                or cv2.contourArea(poly) < 1e-5
+            ):
+                raise ValueError(f"Vùng #{idx + 1} phải là đa giác hợp lệ trong [0, 1].")
+            self.zones.append({"name": str(zone.get("name") or f"cấm đỗ {idx + 1}"), "polygon": poly})
+        if not 0 < self.dwell or not 0 < self.timeout:
+            raise ValueError("Thời gian phải dương.")
+        self.polygon = self.zones[0]["polygon"]
+        self.zone_name = self.zones[0]["name"]
 
         self.states: dict[int, dict[str, Any]] = {}
         self.serial: int = 0
@@ -169,6 +182,12 @@ class ParkingPipeline:
             "last_reset_reason": reset_reason,
         }
 
+    def _zone_list(self) -> list[dict[str, Any]]:
+        zones = getattr(self, "zones", None)
+        if zones:
+            return zones
+        return [{"name": self.zone_name, "polygon": self.polygon}]
+
     def process_frame(self, bgr: np.ndarray, timestamp: float) -> dict[str, Any]:
         t = float(timestamp)
         if not np.isfinite(t) or t < 0 or (self.time is not None and t <= self.time):
@@ -177,7 +196,9 @@ class ParkingPipeline:
 
         h, w = bgr.shape[:2]
         frame_area = float(max(1, w * h))
-        roi = self.polygon * np.array([w, h], dtype=np.float32)
+        wh = np.array([w, h], dtype=np.float32)
+        zone_defs = self._zone_list()
+        rois = [(z["name"], z["polygon"] * wh) for z in zone_defs]
 
         output = self.vehicle.track(
             bgr,
@@ -232,13 +253,28 @@ class ParkingPipeline:
 
             pt_tuple = compute_check_point(box, self.check_point_mode)
             point = np.array(pt_tuple, dtype=np.float32)
-            signed_dist = float(cv2.pointPolygonTest(roi, pt_tuple, True))
+            # Pick the zone containing the check point (or the nearest zone for edge tolerance)
+            zone_dists = [float(cv2.pointPolygonTest(r, pt_tuple, True)) for _, r in rois]
+            zone_idx = int(np.argmax(zone_dists))
+            signed_dist = zone_dists[zone_idx]
             inside_raw = signed_dist >= 0.0
+            zone_label = rois[zone_idx][0]
 
             bw, bh = x2 - x1, y2 - y1
             max_drift = max(self.min_drift_px, min(bw, bh) * self.drift_ratio)
 
             state = self.states.get(tid)
+            if (
+                state is not None
+                and inside_raw
+                and state.get("inside")
+                and state.get("zone_idx", zone_idx) != zone_idx
+            ):
+                # Vehicle moved from one forbidden zone straight into another: end the old zone's alert
+                if state["event"]:
+                    closed.append(state["event"])
+                del self.states[tid]
+                state = None
             drift_px = 0.0
             anchor_iou = 1.0
             reset_reason = ""
@@ -357,6 +393,7 @@ class ParkingPipeline:
                                 else:
                                     reset_reason = f"Nghi rung khung ({drift_px:.0f}px, chờ xác nhận)"
 
+            state["zone_idx"] = zone_idx
             if reset_reason:
                 state["last_reset_reason"] = reset_reason
                 state["last_reset_time"] = t
@@ -390,7 +427,7 @@ class ParkingPipeline:
                         "track_id": tid,
                         "second": t,
                         "elapsed_s": elapsed,
-                        "zone": self.zone_name,
+                        "zone": zone_label,
                         "phase": "created",
                         "vehicle_class": cls,
                         "plate": chosen["plate"] if chosen else None,
@@ -404,14 +441,14 @@ class ParkingPipeline:
                         "track_id": tid,
                         "second": t,
                         "elapsed_s": elapsed,
-                        "zone": self.zone_name,
+                        "zone": zone_label,
                         "phase": "announce",
                         "vehicle_class": cls,
                         "plate": chosen["plate"],
                         "confidence": chosen["confidence"],
                         "plate_image": chosen["image"],
-                        "alert_text": self._rt_mod.vietnamese_alert(chosen["plate"], self.zone_name),
-                        "speech_text": self._rt_mod.vietnamese_alert(chosen["plate"], self.zone_name, True),
+                        "alert_text": self._rt_mod.vietnamese_alert(chosen["plate"], zone_label),
+                        "speech_text": self._rt_mod.vietnamese_alert(chosen["plate"], zone_label, True),
                     }
                 )
 
@@ -424,6 +461,8 @@ class ParkingPipeline:
                     "check_point": (round(pt_tuple[0], 1), round(pt_tuple[1], 1)),
                     "check_point_mode": self.check_point_mode,
                     "inside": inside,
+                    "zone": zone_label if inside else "",
+                    "zone_index": zone_idx if inside else -1,
                     "elapsed_s": elapsed,
                     "still_since": state["still_since"],
                     "drift_px": round(drift_px, 1),

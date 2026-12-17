@@ -126,6 +126,7 @@
   let imgHeight = 720;
   let points = [];        // Array of [nx, ny] in [0, 1]
   let zoneName = "cấm đỗ A";
+  let otherZones = [];
   let lastRevision = -1;
   let localSeq = 0;
   let previewMode = false;
@@ -257,6 +258,36 @@
       ctx.fillStyle = "#94a3b8";
       ctx.font = "14px Segoe UI, sans-serif";
       ctx.fillText("Đang tải khung hình xem trước...", 18, 32);
+    }
+
+    // Other zones (context) drawn dimmed behind the zone being edited
+    for (const oz of otherZones) {
+      const op = oz.points || [];
+      if (op.length < 3) continue;
+      ctx.beginPath();
+      ctx.moveTo(op[0][0] * W, op[0][1] * H);
+      for (let i = 1; i < op.length; i++) ctx.lineTo(op[i][0] * W, op[i][1] * H);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(59, 130, 246, 0.18)";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "rgba(96, 165, 250, 0.95)";
+      ctx.setLineDash([6, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      let sx = 0, my = H;
+      for (const p of op) { sx += p[0] * W; my = Math.min(my, p[1] * H); }
+      const olabel = oz.name || "";
+      ctx.font = "600 12px Segoe UI, sans-serif";
+      const otw = ctx.measureText(olabel).width;
+      const ox = Math.max(6, Math.min(W - otw - 16, sx / op.length - otw / 2 - 6));
+      const oy = Math.max(6, my - 24);
+      ctx.fillStyle = "#1d4ed8";
+      ctx.beginPath();
+      ctx.roundRect(ox, oy, otw + 12, 20, 5);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(olabel, ox + 6, oy + 14);
     }
 
     const crossed = isSelfIntersecting(points);
@@ -436,6 +467,7 @@
     if (!event.data || event.data.type !== "streamlit:render") return;
     const args = event.data.args || {};
     zoneName = args.zoneName || "cấm đỗ A";
+    otherZones = Array.isArray(args.otherZones) ? args.otherZones : [];
     imgWidth = Number(args.imageWidth) || 1280;
     imgHeight = Number(args.imageHeight) || 720;
 
